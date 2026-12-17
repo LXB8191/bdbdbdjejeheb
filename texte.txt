@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+"""
+╔══════════════════════════════════════════════════════════════════════════════╗
+║                    XAUUSD PRO TRADER BOT  —  VERSION DÉBUTANT                ║
+║              Analyse multi-timeframe + Alertes Telegram + Sessions           ║
+║                                                                              ║
+║  ⚠️  DISCLAIMER IMPORTANT :                                                  ║
+║  Ceci n'est PAS un conseil financier. Le trading comporte un risque élevé    ║
+║  de perte de capital. Les performances passées ne préjugent pas des          ║
+║  résultats futurs. Utilisez à vos propres risques. Toujours gérer votre      ║
+║  risque (max 1% du capital par trade). Ce bot est éducatif uniquement.       ║
+╚══════════════════════════════════════════════════════════════════════════════╝
+"""
+
+import yfinance as yf
+import pandas as pd
+import numpy as np
+import pandas_ta as ta
+import requests
+from datetime import datetime, timezone
+from colorama import Fore, Style, init
+from tabulate import tabulate
+import time
+import sys
+import warnings
+
+warnings.filterwarnings("ignore")
+init(autoreset=True)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ⚙️  CONFIGURATION  (modifie ici selon tes besoins)
+# ══════════════════════════════════════════════════════════════════════════════
+
+# --- Telegram (optionnel mais très utile) ---
+TELEGRAM_ACTIF = False                  # Mets True pour activer les alertes
+TELEGRAM_TOKEN = "TON_TOKEN_ICI"        # Exemple : "7123456789:AAH..."
+TELEGRAM_CHAT_ID = "TON_CHAT_ID_ICI"    # Exemple : "123456789"
+
+# --- Sessions de trading (heures UTC) ---
+FILTRER_SESSIONS = True
+SESSION_LONDRES = (8, 17)
+SESSION_NEWYORK = (13, 22)
+
+# --- Qualité du signal ---
+SCORE_MINIMUM_POUR_ALERTE = 25
+
+# --- Timeframes analysés ---
+TIMEFRAMES = {
+    "M15": {"period": "5d",  "interval": "15m"},
+    "H1":  {"period": "60d", "interval": "1h"},
+    "H4":  {"period": "6mo", "interval": "1h"},
+    "D1":  {"period": "2y",  "interval": "1d"},
+}
+
+TICKER = "GC=F"
+LIVE_API = "https://xaus.com/api/v1/spot?compact=1"
+
+
+def clear_screen():
+    print("\033[H\033[J", end="")
+
+
+def get_live_price():
+    try:
+        r = requests.get(LIVE_API, timeout=8)
+        data = r.json()
+        price = float(data.get("spot_usd_oz") or data.get("xau", {}).get("price", 0))
+        as_of = data.get("price_as_of") or data.get("updated_at", "")
+        age = data.get("data_state", {}).get("age_seconds", None)
+        return price, as_of, age
+    except Exception as e:
+        return None, None, str(e)
+
+
+def download_data(period, interval):
+    df = yf.download(TICKER, period=period, interval=interval, progress=False, auto_adjust=True)
+    if df.empty:
+        return df
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.droplevel(1)
+    df = df[["Open", "High", "Low", "Close", "Volume"]].dropna()
+    df.index = pd.to_datetime(df.index)
+    return df
+
+
+def resample_to_h4(df_h1):
+    ohlc = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+    return df_h1.resample("4h").agg(ohlc).dropna()
+
+
+def is_good_session():
+    now_utc = datetime.now(timezone.utc).hour
+    in_london = SESSION_LONDRES[0] <= now_utc < SESSION_LONDRES[1]
+    in_ny = SESSION_NEWYORK[0] <= now_utc < SESSION_NEWYORK[1]
+    return in_london or in_ny, "Londres" if in_london else ("New York" if in_ny else "Hors session")
+
+
+def send_telegram(message):
+    if not TELEGRAM_ACTIF:
+        return
+    if "TON_TOKEN" in TELEGRAM_TOKEN or "TON_CHAT" in TELEGRAM_CHAT_ID:
+        print(Fore.YELLOW + "⚠️  Telegram non configuré")
+        return
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML"}
+        requests.post(url, json=payload, timeout=10)
+        print(Fore.GREEN + "✅ Alerte Telegram envoyée !")
+    except Exception as e:
+        print(Fore.RED + f"❌ Erreur Telegram : {e}")
+
+
+def compute_indicators(df):
+    if len(df) < 50:
+        return df
+    close = df["Close"]
+    high = df["High"]
+    low = df["Low"]
+
+    df["EMA20"] = ta.ema(close, length=20)
+    df["EMA50"] = ta.ema(close, length=50)
+    df["EMA200"] = ta.ema(close, length=200)
+    df["RSI"] = ta.rsi(close, length=14)
+
+    macd = ta.macd(close, fast=12, slow=26, signal=9)
+    if macd is not None:
+        df = pd.concat([df, macd], axis=1)
+
+    bb = ta.bbands(close, length=20, std=2)
+    if bb is not None:
+        df = pd.concat([df, bb], axis=1)
+
+    df["ATR"] = ta.atr(high, low, close, length=14)
+
+    stoch = ta.stoch(high, low, close, k=14, d=3, smooth_k=3)
+    if stoch is not None:
+        df = pd.concat([df, stoch], axis=1)
+
+    adx = ta.adx(high, low, close, length=14)
+    if adx is not None:
+        df = pd.concat([df, adx], axis=1)
+
+    return df
+
+
+def find_support_resistance(df, lookback=50, n_levels=3):
+    if len(df) < lookback:
+        lookback = len(df)
+    recent = df.tail(lookback)
+    highs = sorted(recent["High"].values, reverse=True)
+    lows = sorted(recent["Low"].values)
+
+    def cluster(levels, threshold=0.003):
+        if not len(levels):
+            return []
+        clustered = [float(levels[0])]
+        for lvl in levels[1:]:
+            if abs(float(lvl) - clustered[-1]) / clustered[-1] > threshold:
+                clustered.append(float(lvl))
+        return clustered
+
+    supports = cluster(lows)[:n_levels]
+    resistances = cluster(highs)[::-1][:n_levels]
+    return supports, resistances
+
+
+def detect_candle_patterns(df):
+    patterns = []
+    if len(df) < 3:
+        return patterns
+    c2, c3 = df.iloc[-2], df.iloc[-1]
+    body = abs(c3["Close"] - c3["Open"])
+    lower_wick = min(c3["Open"], c3["Close"]) - c3["Low"]
+    upper_wick = c3["High"] - max(c3["Open"], c3["Close"])
+    total = c3["High"] - c3["Low"]
+
+    if (c2["Close"] < c2["Open"] and c3["Close"] > c3["Open"] and
+        c3["Open"] < c2["Close"] and c3["Close"] > c2["Open"]):
+        patterns.append("Bullish Engulfing (signal d'achat)")
+    if (c2["Close"] > c2["Open"] and c3["Close"] < c3["Open"] and
+        c3["Open"] > c2["Close"] and c3["Close"] < c2["Open"]):
+        patterns.append("Bearish Engulfing (signal de vente)")
+
+    if total > 0:
+        if lower_wick > 2 * body and upper_wick < body * 0.5:
+            patterns.append("Hammer (rebond possible)")
+        if upper_wick > 2 * body and lower_wick < body * 0.5:
+            patterns.append("Shooting Star (rejet possible)")
+        if body / total < 0.1:
+            patterns.append("Doji (indécision)")
+    return patterns
+
+
+def analyze_timeframe(df, tf_name, live_price=None):
+    result = {
+        "tf": tf_name, "score": 0, "bias": "NEUTRE", "strength": 0,
+        "reasons": [], "key_levels": {}, "last_close": None,
+        "atr": None, "rsi": None, "patterns": []
+    }
+    if df is None or len(df) < 30:
+        result["reasons"].append("Pas assez de données")
+        return result
+
+    df = compute_indicators(df)
+    last = df.iloc[-1]
+    prev = df.iloc[-2]
+
+    result["last_close"] = float(last["Close"])
+    result["atr"] = float(last["ATR"]) if pd.notna(last.get("ATR")) else None
+    result["rsi"] = float(last["RSI"]) if pd.notna(last.get("RSI")) else None
+
+    score = 0
+    reasons = []
+
+    ema20, ema50, ema200 = last.get("EMA20"), last.get("EMA50"), last.get("EMA200")
+    if pd.notna(ema20) and pd.notna(ema50):
+        if last["Close"] > ema20 > ema50:
+            score += 20
+            reasons.append("Prix au-dessus des moyennes → tendance haussière court terme")
+        elif last["Close"] < ema20 < ema50:
+            score -= 20
+            reasons.append("Prix en-dessous des moyennes → tendance baissière court terme")
+        if pd.notna(ema200):
+            if last["Close"] > ema200:
+                score += 15
+                reasons.append("Prix au-dessus de l'EMA200 → biais haussier long terme")
+            else:
+                score -= 15
+                reasons.append("Prix en-dessous de l'EMA200 → biais baissier long terme")
+
+    rsi = last.get("RSI")
+    if pd.notna(rsi):
+        if rsi < 30:
+            score += 15
+            reasons.append(f"RSI = {rsi:.1f} → zone de SURVENTE")
+        elif rsi > 70:
+            score -= 15
+            reasons.append(f"RSI = {rsi:.1f} → zone de SURACHAT")
+        elif rsi > 50:
+            score += 5
+            reasons.append(f"RSI = {rsi:.1f} → léger momentum haussier")
+        else:
+            score -= 5
+            reasons.append(f"RSI = {rsi:.1f} → léger momentum baissier")
+
+    if "MACD_12_26_9" in df.columns and pd.notna(last.get("MACD_12_26_9")):
+        macd_val = last["MACD_12_26_9"]
+        signal_val = last["MACDs_12_26_9"]
+        if macd_val > signal_val and prev.get("MACD_12_26_9", 0) <= prev.get("MACDs_12_26_9", 0):
+            score += 15
+            reasons.append("MACD croisement haussier")
+        elif macd_val < signal_val and prev.get("MACD_12_26_9", 0) >= prev.get("MACDs_12_26_9", 0):
+            score -= 15
+            reasons.append("MACD croisement baissier")
+        elif macd_val > signal_val:
+            score += 8
+            reasons.append("MACD au-dessus de sa signal")
+        else:
+            score -= 8
+            reasons.append("MACD en-dessous de sa signal")
+
+    bbl = last.get("BBL_20_2.0")
+    bbu = last.get("BBU_20_2.0")
+    if pd.notna(bbl) and pd.notna(bbu):
+        if last["Close"] < bbl:
+            score += 12
+            reasons.append("Prix sous la bande inférieure de Bollinger")
+        elif last["Close"] > bbu:
+            score -= 12
+            reasons.append("Prix au-dessus de la bande supérieure de Bollinger")
+
+    stoch_k = last.get("STOCHk_14_3_3")
+    if pd.notna(stoch_k):
+        if stoch_k < 20:
+            score += 10
+            reasons.append(f"Stochastic = {stoch_k:.1f} → survente")
+        elif stoch_k > 80:
+            score -= 10
+            reasons.append(f"Stochastic = {stoch_k:.1f} → surachat")
+
+    adx_val = last.get("ADX_14")
+    if pd.notna(adx_val):
+        result["strength"] = float(adx_val)
+        if adx_val > 25:
+            if score > 0:
+                score += 8
+                reasons.append(f"ADX = {adx_val:.1f} → tendance FORTE")
+            elif score < 0:
+                score -= 8
+                reasons.append(f"ADX = {adx_val:.1f} → tendance FORTE")
+        else:
+            reasons.append(f"ADX = {adx_val:.1f} → marché sans tendance claire")
+
+    patterns = detect_candle_patterns(df)
+    result["patterns"] = patterns
+    for p in patterns:
+        if "achat" in p.lower() or "Hammer" in p or "Bullish" in p:
+            score += 8
+        elif "vente" in p.lower() or "Shooting" in p or "Bearish" in p:
+            score -= 8
+        reasons.append(f"Figure : {p}")
+
+    supports, resistances = find_support_resistance(df)
+    result["key_levels"] = {
+        "supports": [round(s, 2) for s in supports],
+        "resistances": [round(r, 2) for r in resistances]
+    }
+
+    price = live_price if live_price else last["Close"]
+    for s in supports:
+        if abs(price - s) / price < 0.004:
+            score += 7
+            reasons.append(f"Prix proche d'un support ({s:.2f})")
+    for r in resistances:
+        if abs(price - r) / price < 0.004:
+            score -= 7
+            reasons.append(f"Prix proche d'une résistance ({r:.2f})")
+
+    score = max(min(score, 100), -100)
+    result["score"] = score
+    result["reasons"] = reasons
+
+    if score >= 40:
+        result["bias"] = "HAUSSIER FORT"
+    elif score >= 18:
+        result["bias"] = "HAUSSIER"
+    elif score <= -40:
+        result["bias"] = "BAISSIER FORT"
+    elif score <= -18:
+        result["bias"] = "BAISSIER"
+    else:
+        result["bias"] = "NEUTRE / RANGE"
+    return result
+
+
+def generate_final_signal(analyses, live_price):
+    weights = {"M15": 0.15, "H1": 0.25, "H4": 0.30, "D1": 0.30}
+    total_score = 0
+    total_weight = 0
+    details = []
+
+    for a in analyses:
+        w = weights.get(a["tf"], 0.2)
+        total_score += a["score"] * w
+        total_weight += w
+        details.append(f"{a['tf']}: {a['bias']} ({a['score']:+.0f})")
+
+    final_score = total_score / total_weight if total_weight else 0
+    abs_score = abs(final_score)
+
+    if abs_score >= 45:
+        force = "TRÈS FORTE"
+        force_color = Fore.GREEN + Style.BRIGHT if final_score > 0 else Fore.RED + Style.BRIGHT
+    elif abs_score >= 30:
+        force = "FORTE"
+        force_color = Fore.GREEN if final_score > 0 else Fore.RED
+    elif abs_score >= 18:
+        force = "MOYENNE"
+        force_color = Fore.YELLOW
+    else:
+        force = "FAIBLE"
+        force_color = Fore.WHITE
+
+    if final_score >= 30:
+        signal, color, action = "ACHAT FORT", Fore.GREEN + Style.BRIGHT, "BUY"
+    elif final_score >= 15:
+        signal, color, action = "ACHAT", Fore.GREEN, "BUY"
+    elif final_score <= -30:
+        signal, color, action = "VENTE FORTE", Fore.RED + Style.BRIGHT, "SELL"
+    elif final_score <= -15:
+        signal, color, action = "VENTE", Fore.RED, "SELL"
+    else:
+        signal, color, action = "PAS DE TRADE CLAIR", Fore.YELLOW, "NEUTRAL"
+
+    atr = None
+    for a in analyses:
+        if a["tf"] in ["H1", "H4"] and a["atr"]:
+            atr = a["atr"]
+            break
+    if atr is None:
+        atr = 20.0
+
+    entry = live_price
+    if action == "BUY":
+        sl = entry - 1.5 * atr
+        tp1 = entry + 1.5 * atr
+        tp2 = entry + 2.5 * atr
+        tp3 = entry + 4.0 * atr
+        rr = (tp2 - entry) / (entry - sl)
+    elif action == "SELL":
+        sl = entry + 1.5 * atr
+        tp1 = entry - 1.5 * atr
+        tp2 = entry - 2.5 * atr
+        tp3 = entry - 4.0 * atr
+        rr = (entry - tp2) / (sl - entry)
+    else:
+        sl = tp1 = tp2 = tp3 = None
+        rr = None
+
+    return {
+        "signal": signal, "action": action, "color": color,
+        "force": force, "force_color": force_color,
+        "final_score": final_score, "details": details,
+        "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
+        "rr": rr, "atr": atr
+    }
+
+
+def print_header(live_price, as_of, age, session_ok, session_name):
+    print(Fore.CYAN + Style.BRIGHT + "═" * 80)
+    print(Fore.CYAN + Style.BRIGHT + "          🥇  XAUUSD PRO TRADER BOT  —  VERSION DÉBUTANT  🥇")
+    print(Fore.CYAN + Style.BRIGHT + "═" * 80)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    print(f"  Date d'analyse     : {now}")
+    if live_price:
+        age_str = f" (il y a {age}s)" if age is not None else ""
+        print(f"  Prix de l'Or       : {Fore.YELLOW}{Style.BRIGHT}{live_price:.2f} USD{Style.RESET_ALL}{age_str}")
+    print(f"  Session actuelle   : {Fore.GREEN if session_ok else Fore.YELLOW}{session_name}{Style.RESET_ALL}")
+    if not session_ok and FILTRER_SESSIONS:
+        print(f"  {Fore.YELLOW}→ Hors des meilleures heures (Londres / New York). Signaux plus stricts.")
+    print(Fore.CYAN + "─" * 80)
+
+
+def print_timeframe_analysis(analyses):
+    print(Fore.MAGENTA + Style.BRIGHT + "\n📊  ANALYSE DES DIFFÉRENTS TIMEFRAMES\n")
+    print(Fore.WHITE + "  (M15 = court terme | H1 = moyen | H4 = moyen-long | D1 = long terme)\n")
+
+    table = []
+    for a in analyses:
+        bias_color = (Fore.GREEN if "HAUSSIER" in a["bias"]
+                      else Fore.RED if "BAISSIER" in a["bias"]
+                      else Fore.YELLOW)
+        rsi_str = f"{a['rsi']:.1f}" if a['rsi'] else "N/A"
+        atr_str = f"{a['atr']:.1f}" if a['atr'] else "N/A"
+        table.append([a["tf"], bias_color + a["bias"] + Style.RESET_ALL,
+                      f"{a['score']:+.0f}", rsi_str, atr_str])
+
+    print(tabulate(table, headers=["Timeframe", "Direction", "Score", "RSI", "ATR"],
+                   tablefmt="rounded_outline", stralign="center"))
+
+    print(Fore.WHITE + "\n  Petit guide :")
+    print("  • Score positif = biais haussier | Score négatif = biais baissier")
+    print("  • RSI < 30 = survente | RSI > 70 = surachat")
+    print("  • ATR = volatilité (sert pour le Stop Loss)")
+
+
+def print_final_signal(signal_data, session_ok):
+    print("\n" + Fore.CYAN + Style.BRIGHT + "═" * 80)
+    print(Fore.CYAN + Style.BRIGHT + "                    🎯  SIGNAL FINAL")
+    print(Fore.CYAN + Style.BRIGHT + "═" * 80)
+
+    print(f"\n  Signal              : {signal_data['color']}{Style.BRIGHT}{signal_data['signal']}{Style.RESET_ALL}")
+    print(f"  Force du signal     : {signal_data['force_color']}{signal_data['force']}{Style.RESET_ALL}")
+    print(f"  Score global        : {signal_data['final_score']:+.1f} / 100")
+    print(f"  Détail des TF       : {' | '.join(signal_data['details'])}")
+
+    if FILTRER_SESSIONS and not session_ok and signal_data["action"] != "NEUTRAL":
+        print(f"\n  {Fore.YELLOW}⚠️  Attention : hors des meilleures sessions (Londres/New York).")
+        print(f"  {Fore.YELLOW}   Le signal est moins fiable. Mieux vaut attendre.")
+
+    if signal_data["action"] != "NEUTRAL":
+        print(f"\n  {Fore.YELLOW}{Style.BRIGHT}PLAN DE TRADE SIMPLE :{Style.RESET_ALL}")
+        print(f"  ┌──────────────────────────────────────────────────────┐")
+        print(f"  │  Direction     :  {signal_data['action']:<35} │")
+        print(f"  │  Prix d'entrée :  {signal_data['entry']:.2f} USD{' '*25} │")
+        print(f"  │  Stop Loss     :  {signal_data['sl']:.2f} USD   (sécurité){' '*12} │")
+        print(f"  │  Objectif 1    :  {signal_data['tp1']:.2f} USD   (premier but){' '*10} │")
+        print(f"  │  Objectif 2    :  {signal_data['tp2']:.2f} USD   (deuxième but){' '*9} │")
+        print(f"  │  Objectif 3    :  {signal_data['tp3']:.2f} USD   (grand but){' '*12} │")
+        print(f"  │  Risk/Reward   :  1:{signal_data['rr']:.1f}{' '*33} │")
+        print(f"  └──────────────────────────────────────────────────────┘")
+
+        print(f"\n  {Fore.WHITE}{Style.BRIGHT}Comment gérer le trade :{Style.RESET_ALL}")
+        print(f"     1. Ne risque JAMAIS plus de 1% de ton capital")
+        print(f"     2. À l'Objectif 1 → prends une partie des bénéfices et mets SL au prix d'entrée")
+        print(f"     3. Laisse le reste courir vers l'Objectif 2 et 3")
+        print(f"     4. Si Stop Loss touché → accepte la perte et passe à autre chose")
+    else:
+        print(f"\n  {Fore.YELLOW}Aucune opportunité claire pour le moment. Attends une meilleure confluence.")
+
+    print("\n" + Fore.CYAN + "═" * 80)
+    print(Fore.RED + Style.BRIGHT + "  ⚠️  DISCLAIMER : Ceci n'est PAS un conseil financier.")
+    print(Fore.RED + "  Le trading comporte un risque réel de perte d'argent.")
+    print(Fore.CYAN + "═" * 80 + "\n")
+
+
+def create_telegram_message(signal_data, live_price, session_name):
+    emoji = "🟢" if signal_data["action"] == "BUY" else "🔴" if signal_data["action"] == "SELL" else "⚪"
+    msg = f"""
+{emoji} <b>XAUUSD SIGNAL</b> {emoji}
+
+Signal : <b>{signal_data['signal']}</b>
+Force  : {signal_data['force']}
+Score  : {signal_data['final_score']:+.1f}
+
+Prix actuel : <b>{live_price:.2f} USD</b>
+Session     : {session_name}
+"""
+    if signal_data["action"] != "NEUTRAL":
+        msg += f"""
+Plan de trade :
+• Entry : {signal_data['entry']:.2f}
+• SL    : {signal_data['sl']:.2f}
+• TP1   : {signal_data['tp1']:.2f}
+• TP2   : {signal_data['tp2']:.2f}
+• TP3   : {signal_data['tp3']:.2f}
+• R:R   : 1:{signal_data['rr']:.1f}
+"""
+    msg += "\n⚠️ Ceci n'est pas un conseil financier."
+    return msg.strip()
+
+
+def run_analysis(loop=False, interval_seconds=300):
+    last_signal = None
+    while True:
+        try:
+            clear_screen()
+            print(Fore.WHITE + "⏳ Récupération des données en cours...")
+
+            live_price, as_of, age = get_live_price()
+            session_ok, session_name = is_good_session()
+
+            data = {}
+            data["M15"] = download_data(**TIMEFRAMES["M15"])
+            data["H1"]  = download_data(**TIMEFRAMES["H1"])
+            data["D1"]  = download_data(**TIMEFRAMES["D1"])
+            data["H4"]  = resample_to_h4(data["H1"]) if not data["H1"].empty else pd.DataFrame()
+
+            analyses = []
+            for tf in ["M15", "H1", "H4", "D1"]:
+                a = analyze_timeframe(data[tf], tf, live_price)
+                analyses.append(a)
+
+            signal_data = generate_final_signal(analyses, live_price or 0)
+
+            print_header(live_price, as_of, age, session_ok, session_name)
+            print_timeframe_analysis(analyses)
+            print_final_signal(signal_data, session_ok)
+
+            if (TELEGRAM_ACTIF and signal_data["action"] != "NEUTRAL" and
+                abs(signal_data["final_score"]) >= SCORE_MINIMUM_POUR_ALERTE):
+                current_sig = f"{signal_data['action']}_{signal_data['force']}"
+                if current_sig != last_signal:
+                    if not FILTRER_SESSIONS or session_ok or abs(signal_data["final_score"]) >= 40:
+                        msg = create_telegram_message(signal_data, live_price, session_name)
+                        send_telegram(msg)
+                        last_signal = current_sig
+
+            if not loop:
+                break
+
+            print(f"{Fore.WHITE}Prochaine analyse dans {interval_seconds // 60} minutes... (Ctrl+C pour arrêter)")
+            time.sleep(interval_seconds)
+
+        except KeyboardInterrupt:
+            print(f"\n{Fore.YELLOW}Bot arrêté. À bientôt !")
+            break
+        except Exception as e:
+            print(f"{Fore.RED}Erreur : {e}")
+            if not loop:
+                break
+            time.sleep(30)
+
+
+if __name__ == "__main__":
+    print(Fore.CYAN + Style.BRIGHT + """
+╔══════════════════════════════════════════════════════════════════╗
+║           XAUUSD PRO TRADER BOT — VERSION DÉBUTANT               ║
+║                                                                  ║
+║  Ce bot analyse l'or (XAUUSD) et te dit s'il y a une             ║
+║  opportunité d'achat ou de vente, comme un trader pro.           ║
+╚══════════════════════════════════════════════════════════════════╝
+""")
+
+    if len(sys.argv) > 1 and sys.argv[1] in ["--loop", "-l"]:
+        minutes = 5
+        if len(sys.argv) > 2:
+            try:
+                minutes = int(sys.argv[2])
+            except:
+                pass
+        print(f"Mode temps réel activé (toutes les {minutes} minutes)\n")
+        run_analysis(loop=True, interval_seconds=minutes * 60)
+    else:
+        run_analysis(loop=False)
+        print(Fore.WHITE + "Astuces :")
+        print(Fore.YELLOW + "  python xauusd_pro_bot.py --loop 5     → analyse toutes les 5 minutes")
+        print(Fore.YELLOW + "  Modifie TELEGRAM_ACTIF = True         → pour recevoir les alertes")
+        print()
